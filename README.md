@@ -1,9 +1,9 @@
 # Isoline Rail
 
-Practice score 51.9 across five cities, with all 15 service tests passed.<br>
-The solver uses simulated annealing to connect population peaks with short, resilient routes. It moves junctions, grows feeders to reach more residents and adds links where they most reduce detours.<br>
-Sharing junctions and adjusting track geometry saved 97.9 km across the five practice cities in a matched comparison.<br>
-A city with unusually extensive suburban rail may need more coverage or redundancy than its population pattern suggests.
+Practice score 51.4 across five cities, with all 15 service tests passed.<br>
+Simulated annealing connects population peaks and moves junctions so routes can share track. The solver varies the population map and tests possible sets of served peaks before it accepts shorter routes.<br>
+Sharing junctions and adjusting track geometry saved 97.9 km across the five practice cities in a matched test of the initial search.<br>
+An extensive suburban railway may reach more residents than the population map suggests, especially near the edge of the city.
 
 ## Practice results
 
@@ -11,11 +11,11 @@ Each pair shows the proposed railway first and the real railway second. Coverage
 
 | City | Score | Track (km) | Within 1 km (%) | Mean detour | Cut off (%) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Berlin | 34.2 | 315.7 / 922.2 | 67.86 / 64.20 | 1.3551 / 1.4985 | 1.89 / 3.52 |
-| Madrid | 51.1 | 362.9 / 710.4 | 75.00 / 73.40 | 1.3986 / 1.4535 | 2.94 / 12.81 |
-| Seoul | 45.1 | 496.4 / 1100.8 | 74.10 / 72.45 | 1.3592 / 1.4220 | 0.00 / 4.79 |
-| Vienna | 50.5 | 307.6 / 608.6 | 70.90 / 67.99 | 1.4582 / 1.5957 | 17.86 / 27.13 |
-| Warsaw | 78.6 | 331.1 / 421.1 | 67.47 / 50.92 | 1.3669 / 1.5856 | 18.57 / 38.53 |
+| Berlin | 33.6 | 310.3 / 922.2 | 67.28 / 64.20 | 1.3531 / 1.4985 | 1.90 / 3.52 |
+| Madrid | 50.5 | 358.8 / 710.4 | 74.60 / 73.40 | 1.3893 / 1.4535 | 3.18 / 12.81 |
+| Seoul | 44.5 | 489.9 / 1100.8 | 74.10 / 72.45 | 1.3669 / 1.4220 | 0.00 / 4.79 |
+| Vienna | 50.3 | 306.1 / 608.6 | 70.19 / 67.99 | 1.4474 / 1.5957 | 17.28 / 27.13 |
+| Warsaw | 78.2 | 329.1 / 421.1 | 66.77 / 50.92 | 1.3653 / 1.5856 | 18.06 / 38.53 |
 
 The official scorer gives each city equal weight. The slime mould scored 129.5 on the same inputs. The organizer will determine the ranking on five unseen cities.
 
@@ -26,8 +26,11 @@ The official scorer gives each city equal weight. The slime mould scored 129.5 o
 3. Allow lines to share Y junctions and grow feeder branches to reach more residents. A primal-dual iteration shortens track by moving junctions and sliding contact points inside disks of radius 0.9965 km around the cells they serve. Peaks stay fixed.
 4. Refine the four most promising networks. Prune expensive branches, replace bends with chords and rebuild any missing coverage. Compare the complete routes with both uniform and population-rank weights. Add up to three short links where they save enough detour per kilometre.
 5. Trim the most expensive stretches. A chord can replace a bend and a branch with no peak can be removed. Allow up to one percentage point below the estimated coverage target if track saved per resident exceeds the network average by at least 20%. Bound the increase in bridge exposure to 0.3 percentage points.
+6. Perturb the population up to ten times and estimate coverage again. This can raise the target by up to 0.8 percentage points or lower it by up to 1.5 points. Give busy links a higher cost when moving junctions, exchange whole sections of track and check detours for 68 possible sets of counted peaks. Group bridges by the peaks each break would separate to limit the extra exposure for any subset.
 
-With junction sharing and geometric relaxation disabled, the same search and seeds used 1,911.6 km and scored 54.7. With both enabled the network used 1,813.7 km and scored 51.9. Both runs passed all 15 practice tests. A short reference railway can still give a high relative score even if the proposal passes all three tests.
+## What saved track
+
+In a matched test of the initial search, disabling junction sharing and geometric relaxation produced 1,911.6 km of track and a score of 54.7. With both enabled, it used 1,813.7 km and scored 51.9. The final refinement in step 6 reduced the total by a further 19.5 km to 1,794.2 km. All three runs passed the 15 practice tests. Lengths are sums of the city values shown by the scorer.
 
 ## Reproduce the score
 
