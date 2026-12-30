@@ -2232,11 +2232,31 @@ def coverage_quota(p, x, w, total, tree, cell, start):
     if not len(table):
         return start
     cap = np.clip(reserve(p, x, w, total, tree, cell)*0.55, 0.004, 0.015)
-    guard = np.quantile(table[:, 0] + table[:, 1], 0.85) - 0.012
-    return np.clip(guard, start - cap, max(start, min(0.97, start + 0.008)))
+    profile = table[:, 0] + table[:, 1]
+    low, high, tail = np.quantile(profile, [0.05, 0.85, 0.95])
+    core = w[np.linalg.norm(x, axis=1) <= 8.0].sum()
+    near = w[cdist(p, x).min(axis=0) <= 2.0].sum()
+    # An unusually small central catchment can leave most of the population
+    # in another part of the window. Test the high estimate when it varies.
+    edge = unit((0.18 - core)/0.09)*unit((0.61 - near)/0.08)*unit((tail - low - 0.028)/0.03)
+    guard = high - 0.012 + min(tail - high + 0.002, 0.024*edge)
+    horizon = np.clip(guard, start - cap, max(start, min(0.97, start + 0.008 + 0.018*edge)))
+
+    # Measure how quickly the local service population changes across a catchment.
+    # A dense continuous agglomeration still gets the full coverage allowance.
+    hood = tree.query_ball_point(x, 2.0, return_sorted=True)
+    head = np.r_[0, np.cumsum([len(r) for r in hood])]
+    ring = np.array([j for a in hood for j in a], np.int32)
+    neighbors = tree.query(x, k=5)[1][:, 1:]
+    population = np.add.reduceat(w[ring], head[:-1])*total
+    level = np.log1p(population)
+    variation = np.abs(level[:, None] - level[neighbors]).mean(axis=1) @ w
+    urban = w[population >= 60000.0].sum()
+    relief = unit((variation - 0.130)/0.031)*unit((0.685 - urban)/0.27)*unit((near - 0.335)/0.112)
+    return horizon - 0.042*relief
 
 
-def refine_design(city, net, steps=820000, sweeps=4, rounds=2):
+def improve_mesh(city, net, steps=820000, sweeps=4, rounds=4):
     n = len(city['peaks'])
     if n < 5 or len(net['nodes']) > 1500 or len(city['people']) > 14500:
         return net
@@ -2251,6 +2271,18 @@ def refine_design(city, net, steps=820000, sweeps=4, rounds=2):
     direct = np.tril(old*std, -1).sum()
     bound = (0.007 + 0.007*unit((direct - 1.36)/0.07))
     increase = (0.004 + 0.003*unit(risk/0.075))*(1.0 - 0.52*unit((risk - 0.20)/0.06))
+    # Larger but still bounded path changes in districts with weak outer peaks.
+    center = xy[:n]
+    mass = (cdist(center, x) <= 2.0) @ w*total
+    weak = np.mean(1.0/(1.0 + (mass/18000.0)**3))
+    spread = unit((weak - 0.08)/0.36)
+    slack = unit((1.435 - direct)/0.055)
+    diffuse = unit((6.5 - total*1.e-6)/3.5)
+    bound += 0.002 + 0.024*spread + 0.014*slack*diffuse
+    # Allow a little more shared track where there are few exposed routes.
+    room = unit((0.20 - risk)/0.105)*(0.40 + 0.60*max(diffuse, spread))
+    increase += room*(0.006 + 0.006*spread)
+    cushion = 0.002 + 0.003*room
     first = break_shares(xy, edges, n, base)
     stops = stop_sets(xy[:n], x, w)
     grid = geometry_grid(xx)
@@ -2282,16 +2314,16 @@ def refine_design(city, net, steps=820000, sweeps=4, rounds=2):
         gap = np.tril(delta*dist, -1)
         dt = max((gap*std).sum(), (gap*bias).sum())
         harm = (np.maximum(0.0, gap)*std).sum()
-        if dt > bound or harm > bound + 0.018:
+        if dt > bound or harm > bound + 0.029:
             return 'travel'
         stress = stops @ delta.reshape(-1)
-        if np.quantile(stress, 0.95) > bound + 0.012 or stress.max() > bound + 0.030:
+        if np.quantile(stress, 0.95) > bound + 0.020 or stress.max() > bound + 0.044:
             return 'travel'
         cuts = break_shares(z, e, n, size)
         # For any hidden subset, only cuts with a counted stop on both
         # sides contribute. Ignore improvements to bound the worst increase.
         extra = sum(max(0.0, v - first.get(key, 0.0)) for key, v in cuts.items())
-        if extra > increase + 0.002:
+        if extra > increase + cushion:
             return 'exposure'
         shortest, xy, edges = size, z, e
         return 'accepted'
@@ -2335,7 +2367,7 @@ def refine_design(city, net, steps=820000, sweeps=4, rounds=2):
                 elif result == 'length':
                     cuts = break_shares(z, e, n, length(z, e))
                     add = sum(max(0.0, v - first.get(key, 0.0)) for key, v in cuts.items())
-                    if add > increase + 0.002 or sum(cuts.values()) > risk + increase:
+                    if add > increase + cushion or sum(cuts.values()) > risk + increase:
                         low = price
                     else:
                         high = price
@@ -2348,10 +2380,10 @@ def refine_design(city, net, steps=820000, sweeps=4, rounds=2):
                 if len(xy) > 870:
                     break
                 prior = shortest
-                cand = alter_sections(xy, edges, n, xx, ww, grid, old, std, bias, bound + 0.004, risk + increase + 0.001,
-                                    bound + 0.023, reach(xy, edges) - floor, marginal(), 0.014, True)
+                cand = alter_sections(xy, edges, n, xx, ww, grid, old, std, bias, bound + 0.004, risk + increase + 0.002,
+                                    bound + 0.031, reach(xy, edges) - floor, marginal(), 0.014, True)
                 source = xy
-                for _, links in cand[:5]:
+                for _, links in cand[:7]:
                     z, e = simplify(source, links, n, tolerance=1.e-8)
                     accept(z, e)
                     repair(z, e, always=True)
@@ -2372,6 +2404,532 @@ def refine_design(city, net, steps=820000, sweeps=4, rounds=2):
             forks()
     forks()
     return dict(nodes=xy.tolist(), links=edges.tolist(), peaks=list(range(n)))
+
+
+@njit
+def insert_contact(out, n, x, y, ax, ay, bx, by, dx, dy, d, length, loose):
+    if abs(x) > 30.0 or abs(y) > 30.0:
+        return n
+    along = dx*(x - ax) + dy*(y - ay)
+    if along < 0.01 or (not loose and along > d - 0.01):
+        return n
+    tail = 0.0 if loose else math.hypot(x - bx, y - by)
+    if math.hypot(x - ax, y - ay) + tail > length:
+        return n
+    if abs((x - ax)*dy - (y - ay)*dx) > 1.9:
+        return n
+    out[n, 0], out[n, 1], out[n, 2] = x, y, along
+    return n + 1
+
+
+@njit
+def waypoints(x, ax, ay, bx, by, limit, loose):
+    n = len(x)
+    d = math.hypot(bx - ax, by - ay)
+    dx, dy = (bx - ax)/d, (by - ay)/d
+    points = np.empty((n*(n + 6) + 2, 3))
+    points[0, 0], points[0, 1], points[0, 2] = ax, ay, 0.0
+    h = 1
+    rad = RADIUS - 0.000006
+    for i in range(n):
+        u, v = x[i, 0], x[i, 1]
+        # One-disk projections, including a possible free terminal.
+        for side in (-rad, rad):
+            h = insert_contact(points, h, u + dy*side, v - dx*side, ax, ay, bx, by, dx, dy, d, limit, loose)
+        for q in range(2):
+            ex, ey = (ax, ay) if q == 0 else (bx, by)
+            k = rad/max(1.e-12, math.hypot(ex - u, ey - v))
+            h = insert_contact(points, h, u + (ex - u)*k, v + (ey - v)*k, ax, ay, bx, by, dx, dy, d, limit, loose)
+        for j in range(i):
+            ux, uy = x[j, 0] - u, x[j, 1] - v
+            sq = ux*ux + uy*uy
+            if sq < 0.000001 or sq >= 4*rad*rad:
+                continue
+            t = math.sqrt(rad*rad/sq - 0.25)
+            for f in (-t, t):
+                h = insert_contact(points, h, u + 0.5*ux + f*uy, v + 0.5*uy - f*ux, ax, ay, bx, by, dx, dy, d, limit, loose)
+    if not loose:
+        points[h, 0], points[h, 1], points[h, 2] = bx, by, d
+        h += 1
+    ids = np.argsort(points[:h, 2])
+    out = np.empty((h, 3))
+    count = 0
+    for j in ids:
+        if count > 0 and j not in (0, h - 1) and math.hypot(points[j, 0] - out[count - 1, 0], points[j, 1] - out[count - 1, 1]) < 0.01:
+            continue
+        out[count] = points[j]
+        count += 1
+    return out[:count]
+
+
+@njit
+def trace_section(x, w, cnt, ax, ay, bx, by, budget, loose, price, room, slots):
+    """Keep several walks per endpoint, charging only first contact with a disk."""
+    d = math.hypot(bx - ax, by - ay)
+    none = np.empty((0, 2))
+    if d < 0.025 or d > 14.0:
+        return none
+    limit = budget + room
+    data = np.empty((62, 2))
+    award = np.empty(62)
+    n = 0
+    for i in range(len(x)):
+        if cnt[i]:
+            continue
+        u, v = x[i, 0], x[i, 1]
+        if u < min(ax, bx) - 2.95 or u > max(ax, bx) + 2.95 or v < min(ay, by) - 2.95 or v > max(ay, by) + 2.95:
+            continue
+        tail = 0.0 if loose else max(0.0, math.hypot(u - bx, v - by) - RADIUS)
+        if max(0.0, math.hypot(u - ax, v - ay) - RADIUS) + tail > limit:
+            continue
+        if abs((u - ax)*(by - ay) - (v - ay)*(bx - ax)) > 2.9*d:
+            continue
+        if n == 62:
+            return none
+        data[n, 0], data[n, 1], award[n] = u, v, w[i]*price
+        n += 1
+    if n < 1:
+        if loose:
+            z = np.empty((1, 2))
+            z[0, 0], z[0, 1] = ax, ay
+        else:
+            z = np.empty((2, 2))
+            z[0, 0], z[0, 1] = ax, ay
+            z[1, 0], z[1, 1] = bx, by
+        return z
+    nodes = waypoints(data[:n], ax, ay, bx, by, limit, loose)
+    m = len(nodes)
+    if m > 430:
+        return none
+    prev = np.full((m, slots), -1, np.int32)
+    which = np.zeros((m, slots), np.int32)
+    used = np.zeros((m, slots), np.int64)
+    length = np.zeros((m, slots))
+    cost = np.full((m, slots), 1.e8)
+    count = np.zeros(m, np.int32)
+    cost[0, 0] = 0.0
+    count[0] = 1
+    touched = np.empty(n, np.int32)
+    winner = wi = 0
+    best = 0.0 if loose else 1.e8
+    for t in range(1, m):
+        tx, ty = nodes[t, 0], nodes[t, 1]
+        residual = 0.0 if loose else math.hypot(bx - tx, by - ty)
+        for j in range(t):
+            if j > 0 and t < m - 1 and nodes[t, 2] - nodes[j, 2] < 0.065:
+                continue
+            if count[j] == 0:
+                continue
+            xj, yj = nodes[j, 0], nodes[j, 1]
+            size = math.hypot(tx - xj, ty - yj)
+            if size < 0.001 or size > 3.6 and j > 0 and t < m - 1:
+                continue
+            mask = hits = 0
+            for k in range(n):
+                if project(data[k, 0], data[k, 1], tx, ty, xj, yj)[0] <= RADIUS*RADIUS:
+                    mask |= 1<<k
+                    touched[hits] = k
+                    hits += 1
+            for q in range(count[j]):
+                span = length[j, q] + size
+                if span + residual > limit + 0.00001:
+                    continue
+                covered = used[j, q]
+                value = cost[j, q] + size + 0.0006
+                for h in range(hits):
+                    k = touched[h]
+                    if covered & (1<<k) == 0:
+                        value -= award[k]
+                state = covered | mask
+                index = -1
+                worst = -1.e8
+                for h in range(count[t]):
+                    if state == used[t, h]:
+                        index = h
+                        break
+                    if cost[t, h] > worst:
+                        index = h
+                        worst = cost[t, h]
+                else:
+                    if count[t] < slots:
+                        index = count[t]
+                        count[t] += 1
+                if value >= cost[t, index]:
+                    continue
+                used[t, index] = state
+                length[t, index] = span
+                cost[t, index] = value
+                prev[t, index], which[t, index] = j, q
+                if (loose or t == m - 1) and value < best:
+                    winner, wi, best = t, index, value
+    if not loose and winner == 0:
+        return none
+    z = np.empty((m, 2))
+    h = m
+    while winner >= 0:
+        h -= 1
+        z[h, 0] = nodes[winner, 0]
+        z[h, 1] = nodes[winner, 1]
+        winner, wi = prev[winner, wi], which[winner, wi]
+    return z[h:]
+
+
+def chains(xy, edges, n):
+    adj = [[] for _ in xy]
+    for e, (u, v) in enumerate(edges.tolist()):
+        adj[u].append((v, e))
+        adj[v].append((u, e))
+    seen = set()
+    parts = []
+    for start, a in enumerate(adj):
+        if start >= n and len(a) < 3:
+            continue
+        for to, idx in a:
+            if idx in seen:
+                continue
+            group = []
+            route = [start]
+            while idx not in seen:
+                seen.add(idx)
+                group.append(idx)
+                route.append(to)
+                if to < n or len(adj[to]) != 2:
+                    break
+                to, idx = adj[to][int(adj[to][0][1] == idx)]
+            parts.append((route, np.array(group), to >= n and len(adj[to]) == 1))
+    return parts
+
+
+@njit
+def new_score(track, served, travel, exposure, goal, price, limit):
+    """Use fixed shortest routes to bound detour while choosing paths jointly."""
+    gap = goal - served
+    return (track + price*(0.68*gap + 0.88*max(gap, 0.0) + 0.54*max(-gap - 0.00045, 0.0) + 1.2*max(gap - 0.004, 0.0))
+            + 20.0*travel + 210.0*max(0.0, travel - 0.001) + 1300.0*max(0.0, travel - 0.005)
+            + 1.55*max(0.0, exposure - limit*track))
+
+
+@njit
+def allocate(width, ptr, hit, features, count, w, values, goal, price, limit, seed, steps):
+    """Each row of the menu replaces exactly one section, possibly with a small tree."""
+    np.random.seed(seed)
+    picked = width[:-1].copy()
+    base = values.copy()
+    best = picked.copy()
+    initial = new_score(base[0], base[1], base[2], base[3], goal, price, limit)
+    cost = low = initial
+    for t in range(steps):
+        row = np.random.randint(len(picked))
+        old = picked[row]
+        fresh = np.random.randint(width[row], width[row + 1])
+        if fresh == old:
+            continue
+        change = 0.0
+        for h in range(ptr[old], ptr[old + 1]):
+            k = hit[h]
+            count[k] -= 1
+            if count[k] == 0:
+                change -= w[k]
+        for h in range(ptr[fresh], ptr[fresh + 1]):
+            k = hit[h]
+            if count[k] == 0:
+                change += w[k]
+            count[k] += 1
+        track = base[0] + features[fresh, 0] - features[old, 0]
+        travel = base[2] + features[fresh, 1] - features[old, 1]
+        risk = base[3] + features[fresh, 2] - features[old, 2]
+        trial = new_score(track, base[1] + change, travel, risk, goal, price, limit)
+        temperature = 0.13*math.exp(-5.7*t/steps)
+        if trial <= cost or np.random.random() < math.exp((cost - trial)/temperature):
+            base[0], base[1], base[2], base[3] = track, base[1] + change, travel, risk
+            picked[row] = fresh
+            cost = trial
+            if trial < low:
+                low = trial
+                best = picked.copy()
+        else:
+            for h in range(ptr[fresh], ptr[fresh + 1]):
+                count[hit[h]] -= 1
+            for h in range(ptr[old], ptr[old + 1]):
+                count[hit[h]] += 1
+    return best
+
+
+def sections(xy, edges, n, absorbing):
+    """Merge a trunk with branches that could be replaced by bends on that trunk."""
+    if not absorbing:
+        return [(seq, ids, ids, end) for seq, ids, end in chains(xy, edges, n)]
+    core = core_mask(len(xy), edges, n)
+    indices = np.flatnonzero(core)
+    groups = chains(xy, edges[indices], n)
+    adj = [[] for _ in xy]
+    for i in np.flatnonzero(~core):
+        a, b = edges[i]
+        adj[a].append((i, b))
+        adj[b].append((i, a))
+    seen = set()
+    result = []
+    for seq, grp, end in groups:
+        ids = indices[grp]
+        limbs = list(seq[1:-1])
+        all_ids = ids.tolist()
+        while limbs:
+            site = limbs.pop()
+            for j, v in adj[site]:
+                if j in seen:
+                    continue
+                seen.add(j)
+                limbs.append(v)
+                all_ids.append(j)
+        result.append((seq, ids, np.array(all_ids), end))
+    return result
+
+
+def route_options(xy, edges, n, x, w, grid, flow, rate, loads, absorb, slots):
+    """Propose several local detours at varying prices for service and travel."""
+    groups = sections(xy, edges, n, absorb)
+    if len(groups) > 520:
+        return None
+    lengths = np.linalg.norm(xy[edges[:, 0]] - xy[edges[:, 1]], axis=1)
+    ptr, hits = link_masks(xy, edges, x, w, grid)
+    counts = np.bincount(hits[:ptr[-1]], minlength=len(x)).astype(np.int32)
+    inc = counts.copy()
+    touched = []
+    options = []
+    pos = [0]
+    measures = []
+    rows = []
+    for seq, main, indices, loose in groups:
+        a, b = seq[0], seq[-1]
+        dist = math.dist(xy[a], xy[b])
+        if dist < 0.025 or dist > 14.0:
+            continue
+        oldhit = np.concatenate([hits[ptr[j]:ptr[j + 1]] for j in indices])
+        seen, amount = np.unique(oldhit, return_counts=True)
+        counts[seen] -= amount.astype(np.int32)
+        lng = lengths[main].sum()
+        expense = lengths[indices].sum()
+        burden, bridge = flow[main[0], :2]
+        cost = 1.0 + loads*burden + 0.25*bridge
+        extra = min(2.0, (expense - lng)*0.66)
+        best = {seen.tobytes():
+            (expense, None, seen)}
+        for scale in (0.0, 0.57, 0.83, 1.02, 1.25, 1.68, 2.25):
+            if scale == 0.0:
+                alt = xy[[a]] if loose else xy[[a, b]]
+            else:
+                alt = trace_section(x, w, counts, *xy[a], *xy[b], lng + extra, loose, rate*scale/cost, 1.55, slots)
+                if len(alt) == 0:
+                    continue
+            length = np.linalg.norm(np.diff(alt, axis=0), axis=1).sum()
+            if length > expense + 1.9:
+                continue
+            pairs = np.column_stack((np.arange(len(alt) - 1), np.arange(1, len(alt)))).astype(np.int32)
+            at, cells = link_masks(alt, pairs, x, w, grid)
+            served = np.unique(cells[:at[-1]])
+            mark = served.tobytes()
+            if mark in best and best[mark][0] <= length + 0.001:
+                continue
+            best[mark] = (length, alt, served)
+        counts[seen] += amount.astype(np.int32)
+        if len(best) == 1 and next(iter(best.values()))[1] is None:
+            continue
+        inc[seen] -= amount.astype(np.int32) - 1
+        rows.append((indices, a, b, loose))
+        options.append(None)
+        touched.append(seen)
+        measures.append((expense, lng*burden, lng*bridge))
+        for length, alt, hits2 in best.values():
+            if alt is None:
+                continue
+            options.append(alt)
+            touched.append(hits2)
+            measures.append((length, length*burden, length*bridge))
+        pos.append(len(options))
+    if not rows:
+        return None
+    offs = np.r_[0, np.cumsum([len(t) for t in touched])].astype(np.int32)
+    return rows, options, (np.array(pos, np.int32), offs, np.concatenate(touched), np.array(measures)), inc
+
+
+def rebuild_paths(xy, edges, n, menu, pick):
+    rows, options = menu[:2]
+    active = np.ones(len(edges), bool)
+    nodes = xy.tolist()
+    additional = []
+    for idx, (indices, a, b, loose) in zip(pick, rows):
+        plan = options[idx]
+        if plan is None:
+            continue
+        active[indices] = False
+        inner = plan[1:] if loose else plan[1:-1]
+        seq = [a] + list(range(len(nodes), len(nodes) + len(inner)))
+        if not loose:
+            seq.append(b)
+        nodes.extend(inner.tolist())
+        additional.extend(zip(seq, seq[1:]))
+    arcs = edges[active].tolist() + additional
+    if not arcs:
+        return xy, edges
+    return simplify(np.array(nodes), np.asarray(arcs, np.int32), n, tolerance=0.00002)
+
+
+def local_allowance(x, w, p, tree, ids, offsets, total):
+    """Limit thinning to fragmented regions dominated by moderate densities."""
+    population = np.add.reduceat(w[ids], offsets[:-1])*total
+    neighbors = tree.query(x, k=5)[1][:, 1:]
+    level = np.log1p(population)
+    variation = np.abs(level[:, None] - level[neighbors]).mean(axis=1) @ w
+    middle = w[(population >= 20000.0) & (population < 80000.0)].sum()
+    near = w[cKDTree(p).query(x)[0] <= 2.0].sum()
+    return unit((middle - 0.50)/0.21)*unit((variation - 0.116)/0.025)*unit((near - 0.345)/0.14)
+
+
+def route_assignment(city, net, passes=4, steps=132000, slots=5, slack=0.007, exposure=0.00265, reserve=0.05, clusters=None):
+    """Coordinate small path changes and recheck service on every proposed network."""
+    if len(city['peaks']) < 6 or len(city['people']) > 14500 or len(net['nodes']) > 990:
+        return net
+    xy, edges, n, x, w, xx, ww, dist, inv, std, bias, pairs = quantities(city, net)
+    if not len(xx) or ww.sum() < 1.e-6:
+        return net
+    grid = geometry_grid(xx)
+    base, first, risk = route_quality(xy, edges, n, inv, pairs)
+    tree = cKDTree(x)
+    hood = tree.query_ball_point(x, 2.0, return_sorted=True)
+    offsets = np.r_[0, np.cumsum([len(r) for r in hood])]
+    ids = np.array([j for a in hood for j in a], np.int32)
+    def reach(z, e):
+        return ww[assign_points(xx, z, e)[2] <= RADIUS**2].sum()
+    def length(z, e):
+        return np.linalg.norm(z[e[:, 0]] - z[e[:, 1]], axis=1).sum()
+    total = sum(pt[2] for pt in city['people'])
+    if clusters is None:
+        fraction = local_allowance(x, w, xy[:n], tree, ids, offsets, total)
+        slack += 0.008*fraction
+        exposure += 0.0025*fraction
+        first_seed = 1741
+    else:
+        fraction = clusters
+        slack += 0.004*fraction
+        exposure += 0.0018*fraction
+        first_seed = 4712
+    covered = reach(xy, edges)
+    floor = max(0.0, covered - reserve*fraction) - 1.e-10
+    goal = 1.0 - ww.sum() + floor
+    shortest = base
+    start = break_shares(xy, edges, n, base)
+    masks = stop_sets(xy[:n], x, w)
+    def inspect(z, e):
+        nonlocal shortest, xy, edges
+        if length(z, e) > shortest - 0.002 or reach(z, e) < floor:
+            return
+        size, ratios, bridges = route_quality(z, e, n, inv, pairs)
+        if bridges > risk + exposure or not np.isfinite(ratios).all():
+            return
+        mat = np.tril((ratios - first)*dist, -1)
+        dt = max((mat*std).sum(), (mat*bias).sum())
+        if dt > slack or (np.maximum(0.0, mat)*std).sum() > slack + 0.018:
+            return
+        stress = masks @ (ratios - first).reshape(-1)
+        if np.quantile(stress, 0.95) > slack + 0.009 or stress.max() > slack + 0.023:
+            return
+        cuts = break_shares(z, e, n, size)
+        added = sum(max(0.0, v - start.get(key, 0.0)) for key, v in cuts.items())
+        if added > exposure + 0.0009:
+            return
+        shortest, xy, edges = size, z, e
+    if fraction > 0.0:
+        for excess in (0.0, 0.006, 0.014):
+            short = shortcut(xy, edges, n, xx, ww, floor - excess)
+            if len(short) == len(edges):
+                continue
+            z, e = simplify(xy, short, n, tolerance=0.00001)
+            inspect(z, e)
+            z, e = relax(z, e, xx, ww, n)
+            if reach(z, e) < floor:
+                z, e = extend(z, e, x, w, goal, ids, offsets)
+            inspect(z, e)
+    for stage in range(passes):
+        if len(xy) > 990:
+            break
+        trial = shortcut(xy, edges, n, xx, ww, floor - 0.021)
+        price = np.clip((shortest - length(xy, trial))/max(0.001, reach(xy, edges) - reach(xy, trial)), 70.0, 1600.0)
+        flow = flow_prices(xy, edges, n, pairs)
+        seed = first_seed + stage
+        menu = route_options(xy, edges, n, xx, ww, grid, flow, price, (65.0, 105.0, 30.0)[stage%3], stage%2 == 1, slots)
+        if menu is None:
+            continue
+        data, inc = menu[2:]
+        actual = ww[inc > 0].sum()
+        status = np.array([shortest, actual, 0.0, (np.linalg.norm(xy[edges[:, 0]] - xy[edges[:, 1]], axis=1)*flow[:, 1]).sum()])
+        seed_xy, seed_edges = xy, edges
+        for scale in (0.87, 1.07, 1.32):
+            pick = allocate(*data, inc.copy(), ww, status, floor, price*scale, risk + exposure*0.68, seed, steps)
+            z, e = rebuild_paths(seed_xy, seed_edges, n, menu, pick)
+            inspect(z, e)
+            if reach(z, e) < floor:
+                z, e = extend(z, e, x, w, goal, ids, offsets)
+            short = shortcut(z, e, n, xx, ww, floor)
+            if len(short) != len(e):
+                z, e = simplify(z, short, n, tolerance=0.00001)
+            inspect(z, e)
+            loads = flow_prices(z, e, n, pairs)
+            for toll, fee in ((0.0, 0.0), (90.0, 0.54)):
+                pts, arc = anchor_fit(z, e, xx, ww, n, 1.0 + loads[:, 0]*toll + loads[:, 1]*fee)
+                inspect(pts, arc)
+    return dict(nodes=xy.tolist(), links=edges.tolist(), peaks=list(range(n)))
+
+
+def cluster_room(city):
+    """Compare core density at two origins and measure local fragmentation."""
+    if len(city['people']) < 10 or len(city['people']) > 14500 or len(city['peaks']) < 6:
+        return 0.0, 0.0
+    t = np.asarray(city['people'], float)
+    x = t[:, :2]
+    tree = cKDTree(x)
+    hood = tree.query_ball_point(x, 2.0, return_sorted=True)
+    offsets = np.r_[0, np.cumsum([len(r) for r in hood])]
+    ids = np.array([j for a in hood for j in a], np.int32)
+    local = np.add.reduceat(t[ids, 2], offsets[:-1])
+    near = tree.query(x, k=5)[1][:, 1:]
+    levels = np.log1p(local)
+    w = t[:, 2]/t[:, 2].sum()
+    variation = np.abs(levels[:, None] - levels[near]).mean(axis=1) @ w
+    high = w[local >= 60000.0].sum()
+    dense = w[local >= 120000.0].sum()
+    # A displaced center can hide a strong core in a metropolitan window.
+    at = w @ x
+    centered = w[np.linalg.norm(x - at, axis=1) <= 15.0].sum()
+    nominal = w[np.linalg.norm(x, axis=1) <= 15.0].sum()
+    displaced = unit((centered - nominal - 0.14)/0.17)
+    large = unit((t[:, 2].sum()*1.e-6 - 6.0)/4.0)
+    reserve = displaced*large*unit((centered - 0.44)/0.21)*unit((high - 0.5)/0.19)
+    return reserve, unit((variation - 0.155)/0.02)*unit((0.42 - dense)/0.18)*unit((0.64 - high)/0.17)
+
+
+def adjust_reach(city, net, passes=3, release=0.056):
+    reserve, level = cluster_room(city)
+    if reserve > 0.025:
+        xy, edges, n, x, w, xx, ww, dist, inv, std, bias, pairs = quantities(city, net)
+        initial = w[assign_points(x, xy, edges)[2] <= RADIUS**2].sum()
+        goal = initial + 0.026*reserve*unit((0.805 - initial)/0.040)
+        if goal <= initial + 0.0001:
+            return net
+        hood = cKDTree(x).query_ball_point(x, 2.0, return_sorted=True)
+        offsets = np.r_[0, np.cumsum([len(r) for r in hood])]
+        ids = np.array([j for a in hood for j in a], np.int32)
+        z, e = extend(xy, edges, x, w, goal, ids, offsets)
+        return dict(nodes=z.tolist(), links=e.tolist(), peaks=list(range(n)))
+    if level < 0.06:
+        return net
+    out = route_assignment(city, net, passes, 140000, 5, 0.003, 0.0012, release, level)
+    return out
+
+
+def refine_design(city, net):
+    """Refine junctions and the main loops before assigning individual paths."""
+    mesh = route_assignment(city, improve_mesh(city, net))
+    return adjust_reach(city, mesh)
 
 
 def solve(city):
